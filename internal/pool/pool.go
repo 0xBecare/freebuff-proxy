@@ -149,8 +149,7 @@ type tokenEntry struct {
 // New builds the pool over the configured tokens. len(clients) and
 // len(sessions) must both equal len(cfg.AuthTokens); each pair is bound to
 // one token and one RunManager.
-func New(cfg *config.Config, clients []*upstream.Client, sessions []*session.Manager, reg *registry.Registry) (*Pool, error) {
-	if cfg == nil {
+func New(cfg *config.Config, clients []*upstream.Client, sessions []*session.Manager, reg *registry.Registry) (*Pool, error) {	if cfg == nil {
 		return nil, errors.New("pool: nil config")
 	}
 	if reg == nil {
@@ -175,6 +174,42 @@ func New(cfg *config.Config, clients []*upstream.Client, sessions []*session.Man
 	return p, nil
 }
 
+// Build constructs a Pool over cfg.AuthTokens: one upstream client, session
+// manager, and run manager per token, bound to the registry. This is the
+// shared construction path used at boot (main) and on /admin/reload pool
+// rebuilds. No network I/O happens here (transports are built lazily).
+func Build(cfg *config.Config, reg *registry.Registry, logger *slog.Logger) (*Pool, error) {
+	if cfg == nil {
+		return nil, errors.New("pool: nil config")
+	}
+	if reg == nil {
+		return nil, errors.New("pool: nil registry")
+	}
+	clients := make([]*upstream.Client, 0, len(cfg.AuthTokens))
+	sessions := make([]*session.Manager, 0, len(cfg.AuthTokens))
+	for i, token := range cfg.AuthTokens {
+		client, err := upstream.NewWithIndex(token, i, cfg)
+		if err != nil {
+			return nil, fmt.Errorf("pool: build client %d: %w", i, err)
+		}
+		clients = append(clients, client)
+		sessions = append(sessions, session.NewManager(client))
+	}
+	return New(cfg, clients, sessions, reg)
+}
+
+// StopBackground cancels the background prewarm/maintain jobs and waits for
+// them to exit, without draining runs or ending sessions. Used when a pool is
+// swapped out on reload so its maintain loop stops contending with the new
+// pool immediately; Shutdown (after in-flight requests finish) drains the
+// runs and sessions.
+func (p *Pool) StopBackground() {
+	if p.cancel != nil {
+		p.cancel()
+	}
+	p.wg.Wait()
+}
+
 // Acquire resolves the model's agent, picks a start token round-robin, and
 // fails over linearly until a token yields both a run and a session. Returns
 // a lease on success. Registry misses (unknown model) are returned as-is.
@@ -196,7 +231,7 @@ func (p *Pool) Acquire(ctx context.Context, model string) (*Lease, error) {
 	// hot token fails does it fall back to the remaining eligible tokens
 	// from the round-robin start (cold path), exactly like the historical
 	// linear failover. When no token is hot the order is unchanged.
-	order := p.acquireOrder(start, model)
+	order := p.acquireOrder(start, model, agentID)
 	var errs []string
 	var waiting []*session.WaitingRoomError
 	var rateLimited []*upstream.RateLimitError
@@ -233,6 +268,16 @@ func (p *Pool) Acquire(ctx context.Context, model string) (*Lease, error) {
 			continue
 		}
 
+		// Per-agent rate-limit cooldown: skip before any session call so a
+		// locked agent never sends upstream traffic. The remembered 429 is
+		// surfaced so the client keeps getting the right status.
+		if rle := tok.runs.RateLimitErrorAgent(agentID); rle != nil {
+			rateLimited = append(rateLimited, rle)
+			errs = append(errs, fmt.Sprintf("%s: agent %s rate limited", name, agentID))
+			p.logger.Debug("pool: token agent skipped (rate limited)", "token", idx+1, "agent", agentID)
+			continue
+		}
+
 		instanceID, err := tok.session.EnsureSessionForModel(ctx, model)
 		if err != nil {
 			if errors.Is(err, upstream.ErrAuthRejected) {
@@ -262,7 +307,9 @@ func (p *Pool) Acquire(ctx context.Context, model string) (*Lease, error) {
 				p.logger.Debug("pool: token cooling down", "token", idx+1, "duration", runs.DefaultCooldown.String())
 			}
 			if rle := asRateLimit(err); rle != nil {
-				tok.runs.CooldownRateLimit(rle)
+				// Run-level 429 is model/agent-specific: lock only this agent
+				// so the token's other models keep working.
+				tok.runs.CooldownRateLimitAgent(rle, agentID)
 				rateLimited = append(rateLimited, rle)
 			}
 			if be := asBan(err); be != nil {
@@ -306,16 +353,22 @@ func (p *Pool) Acquire(ctx context.Context, model string) (*Lease, error) {
 // (hot-session-first selection, see Acquire). start is the round-robin
 // start index; model is the requested upstream model, used as a tiebreak to
 // prefer a hot token whose session already serves it (sessions are shared
-// across models in practice, so the match is not a requirement).
-func (p *Pool) acquireOrder(start int, model string) []int {
+// across models in practice, so the match is not a requirement). agentID is
+// the model's agent, used so tokens whose agent is per-agent rate-limited
+// are not treated as eligible.
+func (p *Pool) acquireOrder(start int, model, agentID string) []int {
 	// eligible mirrors the per-token checks the failover loop applies:
-	// not cooling down and (when configured) under the daily message cap.
+	// not cooling down, (when configured) under the daily message cap, and
+	// not rate-limited for the requested agent.
 	eligible := func(idx int) bool {
 		tok := p.toks[idx]
 		if time.Now().Before(tok.runs.CooldownUntil()) {
 			return false
 		}
 		if p.cfg.MaxMessagesPerDay > 0 && p.usageCount(idx) >= p.cfg.MaxMessagesPerDay {
+			return false
+		}
+		if tok.runs.RateLimitErrorAgent(agentID) != nil {
 			return false
 		}
 		return true
@@ -419,6 +472,12 @@ func (p *Pool) AcquireBridge(ctx context.Context, clientToken, model string) (*L
 		return nil, p.bridgeDailyLimitError(entry)
 	}
 
+	// Per-agent rate-limit cooldown: skip before any session call so a
+	// locked agent never sends upstream traffic.
+	if rle := entry.runs.RateLimitErrorAgent(agentID); rle != nil {
+		return nil, rle
+	}
+
 	instanceID, err := entry.session.EnsureSessionForModel(ctx, model)
 	if err != nil {
 		if errors.Is(err, upstream.ErrAuthRejected) {
@@ -440,7 +499,9 @@ func (p *Pool) AcquireBridge(ctx context.Context, clientToken, model string) (*L
 			p.logger.Debug("pool: bridge entry cooling down", "duration", runs.DefaultCooldown.String())
 		}
 		if rle := asRateLimit(err); rle != nil {
-			entry.runs.CooldownRateLimit(rle)
+			// Run-level 429 is model/agent-specific: lock only this agent
+			// so the entry's other models keep working.
+			entry.runs.CooldownRateLimitAgent(rle, agentID)
 		}
 		if be := asBan(err); be != nil {
 			entry.runs.CooldownBan(be)
@@ -472,13 +533,14 @@ func (p *Pool) LeaseRelease(lease *Lease) {
 }
 
 // InvalidateSession drops the cached free session of token so the next
-// Acquire re-creates it (session-invalid recovery). Out-of-range tokens are
-// ignored.
-func (p *Pool) InvalidateSession(token int) {
+// Acquire re-creates it (session-invalid recovery). The upstream slot is
+// released so a stale session does not pin the account to its old model.
+// Out-of-range tokens are ignored.
+func (p *Pool) InvalidateSession(ctx context.Context, token int) {
 	if token < 0 || token >= len(p.toks) {
 		return
 	}
-	p.toks[token].session.Invalidate()
+	p.toks[token].session.Invalidate(ctx)
 }
 
 // InvalidateRun drops the current run of token for agentID so the next
@@ -500,14 +562,15 @@ func (p *Pool) CooldownToken(token int, d time.Duration) {
 	p.toks[token].runs.Cooldown(d)
 }
 
-// CooldownTokenRateLimit applies a rate-limit cooldown to token
-// (remembered so Acquire surfaces 429 + Retry-After during the window).
-// Out-of-range tokens are ignored.
-func (p *Pool) CooldownTokenRateLimit(token int, rle *upstream.RateLimitError) {
+// CooldownTokenRateLimit applies a per-agent rate-limit cooldown to token
+// for agentID (a model hit its own quota; the remembered error is surfaced
+// so Acquire returns 429 + Retry-After during the window, while the token's
+// other agents keep working). Out-of-range tokens are ignored.
+func (p *Pool) CooldownTokenRateLimit(token int, agentID string, rle *upstream.RateLimitError) {
 	if token < 0 || token >= len(p.toks) || rle == nil {
 		return
 	}
-	p.toks[token].runs.CooldownRateLimit(rle)
+	p.toks[token].runs.CooldownRateLimitAgent(rle, agentID)
 }
 
 // CooldownTokenBan applies a ban cooldown to token (remembered so
@@ -521,11 +584,13 @@ func (p *Pool) CooldownTokenBan(token int, be *upstream.BanError) {
 
 // InvalidateBridgeSession drops the cached free session of the bridge
 // entry so the next AcquireBridge re-creates it (session-invalid recovery).
-func (p *Pool) InvalidateBridgeSession(lease *Lease) {
+// The upstream slot is released so a stale session does not pin the account
+// to its old model.
+func (p *Pool) InvalidateBridgeSession(ctx context.Context, lease *Lease) {
 	if lease == nil || lease.Bridge == nil {
 		return
 	}
-	lease.Bridge.session.Invalidate()
+	lease.Bridge.session.Invalidate(ctx)
 }
 
 // InvalidateBridgeRun drops the current run of the bridge entry for agentID
@@ -546,13 +611,14 @@ func (p *Pool) CooldownBridge(lease *Lease, d time.Duration) {
 	lease.Bridge.runs.Cooldown(d)
 }
 
-// CooldownBridgeRateLimit applies a rate-limit cooldown to the bridge entry
-// (remembered so AcquireBridge surfaces 429 + Retry-After).
+// CooldownBridgeRateLimit applies a per-agent rate-limit cooldown to the
+// bridge entry (the leased agent hit its own quota; remembered so
+// AcquireBridge surfaces 429 + Retry-After while other agents keep working).
 func (p *Pool) CooldownBridgeRateLimit(lease *Lease, rle *upstream.RateLimitError) {
 	if lease == nil || lease.Bridge == nil || rle == nil {
 		return
 	}
-	lease.Bridge.runs.CooldownRateLimit(rle)
+	lease.Bridge.runs.CooldownRateLimitAgent(rle, lease.AgentID)
 }
 
 // CooldownBridgeBan applies a ban cooldown to the bridge entry (remembered
@@ -783,19 +849,22 @@ func (p *Pool) usageResetIn(token int) time.Duration {
 // bridgeEntryFor returns the cached bridge entry for clientToken, creating
 // it on first use (upstream client + session manager + run manager) and
 // recording the use for LRU order. A token that cannot build an upstream
-// client yields an error and is never cached.
+// client yields an error and is never cached. The evicted entry's runs are
+// FINISHed OUTSIDE bridgeMu so a cache-full insertion never blocks other
+// bridge requests on a network call.
 func (p *Pool) bridgeEntryFor(clientToken string) (*bridgeEntry, error) {
 	p.bridgeMu.Lock()
-	defer p.bridgeMu.Unlock()
 
 	if entry, ok := p.bridge[clientToken]; ok {
 		entry.lastUsed = time.Now()
 		p.bridgeTouch(clientToken)
+		p.bridgeMu.Unlock()
 		return entry, nil
 	}
 
 	client, err := upstream.New(clientToken, p.cfg)
 	if err != nil {
+		p.bridgeMu.Unlock()
 		return nil, fmt.Errorf("bridge: %w", err)
 	}
 	entry := &bridgeEntry{token: clientToken, client: client}
@@ -805,7 +874,12 @@ func (p *Pool) bridgeEntryFor(clientToken string) (*bridgeEntry, error) {
 
 	p.bridge[clientToken] = entry
 	p.bridgeOrder = append(p.bridgeOrder, clientToken)
-	p.bridgeEvictLocked()
+	toEvict := p.bridgeEvictLocked()
+	p.bridgeMu.Unlock()
+
+	for _, e := range toEvict {
+		e.runs.FinishAllRuns(context.Background())
+	}
 	return entry, nil
 }
 
@@ -824,19 +898,21 @@ func (p *Pool) bridgeTouch(clientToken string) {
 }
 
 // bridgeEvictLocked evicts the oldest bridge entries while the cache is
-// over maxBridgeEntries (LRU): the evicted entry's runs are FINISHed
-// best-effort (bounded by the client's session-call timeout), then the
-// entry is dropped. Caller holds bridgeMu.
-func (p *Pool) bridgeEvictLocked() {
+// over maxBridgeEntries (LRU), removing them from the maps. The evicted
+// entries are returned so the caller can FINISH their runs OUTSIDE the lock
+// (FinishAllRuns is a network call). Caller holds bridgeMu.
+func (p *Pool) bridgeEvictLocked() []*bridgeEntry {
+	var evicted []*bridgeEntry
 	for len(p.bridgeOrder) > maxBridgeEntries {
 		oldest := p.bridgeOrder[0]
 		if entry, ok := p.bridge[oldest]; ok {
-			entry.runs.FinishAllRuns(context.Background())
+			evicted = append(evicted, entry)
 		}
 		delete(p.bridge, oldest)
 		p.bridgeOrder = p.bridgeOrder[1:]
 		p.logger.Debug("pool: bridge entry evicted (cache full)", "bridge_entries", len(p.bridge))
 	}
+	return evicted
 }
 
 // bridgeRecordChat appends one successful upstream chat for the bridge

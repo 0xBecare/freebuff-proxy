@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -102,18 +103,31 @@ func runUpdate() {
 		os.Exit(1)
 	}
 
-	if checksumURL != "" {
-		checksumBytes, err := downloadURL(ctx, client, checksumURL)
-		if err == nil {
-			computed := sha256.Sum256(assetBytes)
-			computedHex := hex.EncodeToString(computed[:])
-			if !strings.Contains(string(checksumBytes), computedHex) {
-				fmt.Fprintf(os.Stderr, "ERROR: checksum mismatch! Calculated: %s\n", computedHex)
-				os.Exit(1)
-			}
-			fmt.Println("Checksum verified successfully [ok]")
+	if checksumURL == "" {
+		fmt.Fprintln(os.Stderr, "ERROR: release has no checksums.txt asset; refusing to update without verification")
+		os.Exit(1)
+	}
+	checksumBytes, err := downloadURL(ctx, client, checksumURL)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: download checksums.txt: %v\n", err)
+		os.Exit(1)
+	}
+	assetName := path.Base(assetURL)
+	expected := ""
+	for _, line := range strings.Split(string(checksumBytes), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[1] == assetName {
+			expected = fields[0]
+			break
 		}
 	}
+	computed := sha256.Sum256(assetBytes)
+	computedHex := hex.EncodeToString(computed[:])
+	if expected == "" || !strings.EqualFold(expected, computedHex) {
+		fmt.Fprintf(os.Stderr, "ERROR: checksum mismatch for %s (expected %s, got %s)\n", assetName, expected, computedHex)
+		os.Exit(1)
+	}
+	fmt.Println("Checksum verified successfully [ok]")
 
 	// Extract binary
 	var binaryBytes []byte

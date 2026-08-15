@@ -81,6 +81,7 @@ type rawConfig struct {
 	CLIVersion          string   `json:"CLI_VERSION"`
 	ModelAliases        string   `json:"MODEL_ALIASES"`
 	TransientRetries    *int     `json:"TRANSIENT_RETRIES"`
+	AutoDiscoverToken   *bool    `json:"AUTO_DISCOVER_TOKEN"` // nil = enabled when AUTH_TOKENS is empty
 }
 
 func defaultRawConfig() rawConfig {
@@ -125,6 +126,8 @@ func Load(configPath string) (Config, error) {
 	overrideCSV(&raw.APIKeys, "API_KEYS")
 	overrideString(&raw.HTTPProxy, "HTTP_PROXY")
 	overrideString(&raw.SOCKS5Proxy, "SOCKS5_PROXY")
+	overrideCSV(&raw.SOCKS5Proxies, "SOCKS5_PROXIES")
+	overrideString(&raw.ProxyRotation, "PROXY_ROTATION")
 	overrideString(&raw.CostMode, "COST_MODE")
 	overrideString(&raw.TLSFingerprint, "TLS_FINGERPRINT")
 	overrideString(&raw.RegistryRefresh, "REGISTRY_REFRESH")
@@ -138,6 +141,7 @@ func Load(configPath string) (Config, error) {
 	overrideString(&raw.CLIVersion, "CLI_VERSION")
 	overrideString(&raw.ModelAliases, "MODEL_ALIASES")
 	overrideInt(&raw.TransientRetries, "TRANSIENT_RETRIES")
+	overrideBoolPtr(&raw.AutoDiscoverToken, "AUTO_DISCOVER_TOKEN")
 
 	parseDuration := func(raw, name string) (time.Duration, error) {
 		d, err := time.ParseDuration(strings.TrimSpace(raw))
@@ -229,10 +233,10 @@ func Load(configPath string) (Config, error) {
 	}
 
 	// Auto-discover CLI token if no AUTH_TOKENS were explicitly configured
-	// and AUTO_DISCOVER_TOKEN is not disabled.
+	// and AUTO_DISCOVER_TOKEN is not disabled (default: enabled).
 	autoDiscover := true
-	if v := strings.ToLower(strings.TrimSpace(os.Getenv("AUTO_DISCOVER_TOKEN"))); v == "false" || v == "0" || v == "off" || v == "no" {
-		autoDiscover = false
+	if raw.AutoDiscoverToken != nil {
+		autoDiscover = *raw.AutoDiscoverToken
 	}
 	if autoDiscover && len(cfg.AuthTokens) == 0 {
 		if token, email, srcPath, ok := discoverCLIToken(); ok {
@@ -347,6 +351,15 @@ func (c Config) Validate() error {
 		}
 	}
 
+	if c.ProxyRotation != "" {
+		switch strings.ToLower(c.ProxyRotation) {
+		case "per-token", "round-robin", "random":
+			// valid
+		default:
+			return fmt.Errorf("PROXY_ROTATION %q must be one of: per-token, round-robin, random", c.ProxyRotation)
+		}
+	}
+
 	if c.LogLevel != "" {
 		var level slog.Level
 		if err := level.UnmarshalText([]byte(c.LogLevel)); err != nil {
@@ -433,6 +446,8 @@ func applyDotenv(raw *rawConfig) error {
 	overrideCSVFrom(&raw.APIKeys, get, "API_KEYS")
 	overrideStringFrom(&raw.HTTPProxy, get, "HTTP_PROXY")
 	overrideStringFrom(&raw.SOCKS5Proxy, get, "SOCKS5_PROXY")
+	overrideCSVFrom(&raw.SOCKS5Proxies, get, "SOCKS5_PROXIES")
+	overrideStringFrom(&raw.ProxyRotation, get, "PROXY_ROTATION")
 	overrideStringFrom(&raw.CostMode, get, "COST_MODE")
 	overrideStringFrom(&raw.TLSFingerprint, get, "TLS_FINGERPRINT")
 	overrideStringFrom(&raw.RegistryRefresh, get, "REGISTRY_REFRESH")
@@ -441,6 +456,12 @@ func applyDotenv(raw *rawConfig) error {
 	overrideStringFrom(&raw.LogLevel, get, "LOG_LEVEL")
 	overrideIntFrom(&raw.MaxMessagesPerDay, get, "MAX_MESSAGES_PER_DAY")
 	overrideStringFrom(&raw.IdleRotationTimeout, get, "IDLE_ROTATION_TIMEOUT")
+	overrideBoolFrom(&raw.SafeMode, get, "SAFE_MODE")
+	overrideStringFrom(&raw.RequestJitter, get, "REQUEST_JITTER")
+	overrideStringFrom(&raw.CLIVersion, get, "CLI_VERSION")
+	overrideStringFrom(&raw.ModelAliases, get, "MODEL_ALIASES")
+	overrideIntFrom(&raw.TransientRetries, get, "TRANSIENT_RETRIES")
+	overrideBoolPtrFrom(&raw.AutoDiscoverToken, get, "AUTO_DISCOVER_TOKEN")
 	return nil
 }
 
@@ -510,6 +531,23 @@ func overrideBoolFrom(target *bool, get func(string) string, envName string) {
 		*target = false
 	}
 }
+
+// overrideBoolPtr sets target (*bool) from AUTO_DISCOVER_TOKEN-style env vars;
+// unset or unrecognized values leave target untouched (nil = the default).
+func overrideBoolPtr(target **bool, envName string) {
+	overrideBoolPtrFrom(target, os.Getenv, envName)
+}
+
+func overrideBoolPtrFrom(target **bool, get func(string) string, envName string) {
+	switch strings.ToLower(strings.TrimSpace(get(envName))) {
+	case "1", "true", "yes", "on":
+		*target = boolPtr(true)
+	case "0", "false", "no", "off":
+		*target = boolPtr(false)
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }
 
 // overrideInt sets target from MAX_MESSAGES_PER_DAY-style env vars; unset or
 // unparseable values leave the file/default value untouched.

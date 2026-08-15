@@ -557,6 +557,134 @@ func TestDotenvJSONWins(t *testing.T) {
 	}
 }
 
+// TestDotenvAllKeys verifies every key documented as settable via .env is
+// actually honored — regression for the applyDotenv subset bug where
+// SOCKS5_PROXIES, PROXY_ROTATION, SAFE_MODE, REQUEST_JITTER, CLI_VERSION,
+// MODEL_ALIASES, TRANSIENT_RETRIES and AUTO_DISCOVER_TOKEN were silently
+// ignored when set from the .env file.
+func TestDotenvAllKeys(t *testing.T) {
+	clearEnv(t)
+	// Let the .env file control AUTO_DISCOVER_TOKEN (env is cleared by
+	// clearEnv to "false" which would otherwise win).
+	t.Setenv("AUTO_DISCOVER_TOKEN", "")
+
+	content := strings.Join([]string{
+		"SOCKS5_PROXIES=socks5://s1:1080,socks5://s2:1080",
+		"PROXY_ROTATION=round-robin",
+		"SAFE_MODE=false",
+		"REQUEST_JITTER=1s",
+		"CLI_VERSION=9.9.9",
+		"MODEL_ALIASES=gpt:deepseek/deepseek-v4-flash",
+		"TRANSIENT_RETRIES=0",
+		"AUTO_DISCOVER_TOKEN=false",
+	}, "\n")
+	if err := os.WriteFile(".env", []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if want := []string{"socks5://s1:1080", "socks5://s2:1080"}; !equalStrings(cfg.SOCKS5Proxies, want) {
+		t.Errorf("SOCKS5Proxies = %v, want %v (from .env)", cfg.SOCKS5Proxies, want)
+	}
+	if cfg.ProxyRotation != "round-robin" {
+		t.Errorf("ProxyRotation = %q, want round-robin (from .env)", cfg.ProxyRotation)
+	}
+	if cfg.SafeMode {
+		t.Error("SafeMode = true, want false (from .env)")
+	}
+	if cfg.RequestJitter != time.Second {
+		t.Errorf("RequestJitter = %v, want 1s (from .env)", cfg.RequestJitter)
+	}
+	if cfg.CLIVersion != "9.9.9" {
+		t.Errorf("CLIVersion = %q, want 9.9.9 (from .env)", cfg.CLIVersion)
+	}
+	if got := cfg.ModelAliases["gpt"]; got != "deepseek/deepseek-v4-flash" {
+		t.Errorf("ModelAliases[gpt] = %q, want deepseek/deepseek-v4-flash (from .env)", got)
+	}
+	if cfg.TransientRetries != 0 {
+		t.Errorf("TransientRetries = %d, want 0 (from .env)", cfg.TransientRetries)
+	}
+	// AUTO_DISCOVER_TOKEN=false from .env: no auto-discovery even with a
+	// credentials file present in HOME.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	creds := home + "/.config/manicode/credentials.json"
+	if err := os.MkdirAll(filepath.Dir(creds), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(creds, []byte(`{"default":{"authToken":"fake-cb-token","email":"t@e"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg2.AuthTokens) != 0 || cfg2.DiscoveredSource != "" {
+		t.Errorf("AuthTokens = %v (source %q), want empty (AUTO_DISCOVER_TOKEN=false from .env)", cfg2.AuthTokens, cfg2.DiscoveredSource)
+	}
+}
+
+// TestEnvSocksProxiesRotation verifies the SOCKS5_PROXIES / PROXY_ROTATION
+// environment variables are honored (previously they were only readable from
+// the JSON config file).
+func TestEnvSocksProxiesRotation(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("SOCKS5_PROXIES", "socks5://a:1080,socks5://b:1080")
+	t.Setenv("PROXY_ROTATION", "random")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if want := []string{"socks5://a:1080", "socks5://b:1080"}; !equalStrings(cfg.SOCKS5Proxies, want) {
+		t.Errorf("SOCKS5Proxies = %v, want %v (from env)", cfg.SOCKS5Proxies, want)
+	}
+	if cfg.ProxyRotation != "random" {
+		t.Errorf("ProxyRotation = %q, want random (from env)", cfg.ProxyRotation)
+	}
+}
+
+// TestProxyRotationValidation verifies invalid PROXY_ROTATION values fail fast.
+func TestProxyRotationValidation(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("AUTH_TOKENS", "tok-1")
+	t.Setenv("PROXY_ROTATION", "banana")
+	if _, err := Load(""); err == nil {
+		t.Error("Load with PROXY_ROTATION=banana succeeded, want error")
+	}
+}
+
+// TestAutoDiscoverTokenEnv verifies AUTO_DISCOVER_TOKEN=true from the
+// environment discovers the CLI credentials file and fills AUTH_TOKENS.
+func TestAutoDiscoverTokenEnv(t *testing.T) {
+	clearEnv(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("AUTO_DISCOVER_TOKEN", "true")
+	creds := home + "/.config/manicode/credentials.json"
+	if err := os.MkdirAll(filepath.Dir(creds), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(creds, []byte(`{"default":{"authToken":"fake-cb-token","email":"t@e"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.AuthTokens; len(got) != 1 || got[0] != "fake-cb-token" {
+		t.Errorf("AuthTokens = %v, want [fake-cb-token] (auto-discovered)", got)
+	}
+	if cfg.DiscoveredSource == "" {
+		t.Error("DiscoveredSource empty, want the credentials path")
+	}
+}
+
+
 func TestDotenvMissingIsFine(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("AUTH_TOKENS", "tok-1")

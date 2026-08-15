@@ -23,9 +23,7 @@ import (
 	"freebuff-proxy/internal/pool"
 	"freebuff-proxy/internal/registry"
 	"freebuff-proxy/internal/server"
-	"freebuff-proxy/internal/session"
 	"freebuff-proxy/internal/telemetry"
-	"freebuff-proxy/internal/upstream"
 )
 
 // version is injected at build time by GoReleaser (-ldflags -X main.version=...).
@@ -88,30 +86,21 @@ func main() {
 
 	// One upstream client and session manager per token, bound into the pool
 	// together with a per-token run manager.
-	clients := make([]*upstream.Client, 0, len(cfg.AuthTokens))
-	sessions := make([]*session.Manager, 0, len(cfg.AuthTokens))
-	for i, token := range cfg.AuthTokens {
-		client, err := upstream.NewWithIndex(token, i, &cfg)
-		if err != nil {
-			logger.Error("failed to build upstream client", "err", err)
-			os.Exit(1)
-		}
-		clients = append(clients, client)
-		sessions = append(sessions, session.NewManager(client))
-	}
-	if cfg.DiscoveredSource != "" {
-		logger.Info("auto-discovered FreeBuff token from CLI login", "email", cfg.DiscoveredEmail, "file", cfg.DiscoveredSource)
-	}
-	p, err := pool.New(&cfg, clients, sessions, reg)
+	p, err := pool.Build(&cfg, reg, logger)
 	if err != nil {
 		logger.Error("failed to build pool", "err", err)
 		os.Exit(1)
 	}
+	if cfg.DiscoveredSource != "" {
+		logger.Info("auto-discovered FreeBuff token from CLI login", "email", cfg.DiscoveredEmail, "file", cfg.DiscoveredSource)
+	}
 
 	// Prewarm + the 60s maintain loop run until ctx is canceled (shutdown).
-	p.Start(ctx)
+	// Server.Start owns the pool lifecycle so /admin/reload can rebuild and
+	// swap the pool without the main goroutine losing track of it.
+	srv := server.New(&cfg, p, reg, logger, *configPath)
+	srv.Start(ctx)
 
-	srv := server.New(&cfg, p, reg, logger)
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
@@ -183,7 +172,7 @@ func main() {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		logger.Warn("http server shutdown incomplete", "err", err)
 	}
-	p.Shutdown(shutdownCtx)
+	srv.Shutdown(shutdownCtx)
 	logger.Info("shutdown complete")
 }
 

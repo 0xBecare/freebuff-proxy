@@ -25,8 +25,11 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"freebuff-proxy/internal/config"
@@ -46,22 +49,54 @@ const (
 )
 
 // Server is the HTTP handler holder: routes are built by Handler().
+//
+// cfg and pool are swapped atomically on /admin/reload: the config pointer
+// changes always, and the pool is rebuilt and swapped when pool-affecting
+// keys change. Readers (handlers, requireAuth) load the current values per
+// request, so a reload can never race with a request.
 type Server struct {
-	cfg     *config.Config
-	pool    *pool.Pool
+	cfg     atomic.Pointer[config.Config]
+	pool    atomic.Pointer[pool.Pool]
 	reg     *registry.Registry
 	logger  *slog.Logger
 	started time.Time
+
+	// configPath is the -config file passed at startup; reload re-reads it
+	// so a reload always resolves the same sources as boot.
+	configPath string
+	// shutdownCtx is the process shutdown context; pools (re)built on reload
+	// start their background jobs against it.
+	shutdownCtx context.Context
+	// poolMu serializes pool rebuilds so two reloads never interleave.
+	poolMu sync.Mutex
 }
 
 // New builds the server over the configured pool and registry. A nil logger
-// falls back to slog.Default(). The started timestamp pins /v1/models
-// "created" and /healthz uptime.
-func New(cfg *config.Config, p *pool.Pool, reg *registry.Registry, logger *slog.Logger) *Server {
+// falls back to slog.Default(). configPath is the -config file path ("" when
+// none) so /admin/reload resolves the same sources as boot. The started
+// timestamp pins /v1/models "created" and /healthz uptime.
+func New(cfg *config.Config, p *pool.Pool, reg *registry.Registry, logger *slog.Logger, configPath string) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Server{cfg: cfg, pool: p, reg: reg, logger: logger, started: time.Now()}
+	s := &Server{reg: reg, logger: logger, started: time.Now(), configPath: configPath}
+	s.cfg.Store(cfg)
+	s.pool.Store(p)
+	return s
+}
+
+// Start launches the pool's background jobs (prewarm + maintain) against the
+// given shutdown context. Called once at boot; reloads start their own pools
+// against the same context.
+func (s *Server) Start(ctx context.Context) {
+	s.shutdownCtx = ctx
+	s.pool.Load().Start(ctx)
+}
+
+// Shutdown stops the current pool's background jobs and drains its runs and
+// sessions, bounded by ctx.
+func (s *Server) Shutdown(ctx context.Context) {
+	s.pool.Load().Shutdown(ctx)
 }
 
 // Handler returns the route table wrapped in an access-log middleware. Method
@@ -139,12 +174,16 @@ func remoteHost(r *http.Request) string {
 // are configured the handler passes through untouched; /healthz is always
 // exempt (the caller wires it without requireAuth). Bridge mode (no
 // AUTH_TOKENS) also passes through: the Authorization header IS the upstream
-// token there, and API_KEYS is meaningless.
+// token there, and API_KEYS is meaningless. The decision is made per request
+// against the current config so a reload of API_KEYS / AUTH_TOKENS takes
+// effect immediately.
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
-	if len(s.cfg.APIKeys) == 0 || s.cfg.BridgeMode() {
-		return next
-	}
 	return func(w http.ResponseWriter, r *http.Request) {
+		cfg := s.cfg.Load()
+		if len(cfg.APIKeys) == 0 || cfg.BridgeMode() {
+			next(w, r)
+			return
+		}
 		if !s.authorized(r) {
 			s.writeJSONError(w, http.StatusUnauthorized,
 				"Invalid API key", "invalid_request_error", "invalid_api_key", 0)
@@ -167,7 +206,7 @@ func (s *Server) authorized(r *http.Request) bool {
 	if provided == "" {
 		return false
 	}
-	for _, key := range s.cfg.APIKeys {
+	for _, key := range s.cfg.Load().APIKeys {
 		if subtle.ConstantTimeCompare([]byte(provided), []byte(key)) == 1 {
 			return true
 		}
@@ -252,11 +291,15 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		reqAttrs = append(reqAttrs, "reasoning_effort", reasoningEffort)
 	}
 	s.logger.Info("chat request", reqAttrs...)
+	// Load the current pool/config atomically: a /admin/reload may swap
+	// either between two requests; this request must use one consistent pair.
+	p := s.pool.Load()
+	cfg := s.cfg.Load()
 	// Bridge mode (no AUTH_TOKENS): the client's Authorization header IS the
 	// upstream token. No token → 401 before touching the pool.
 	var up io.ReadCloser
 	var lease *pool.Lease
-	if s.cfg.BridgeMode() {
+	if cfg.BridgeMode() {
 		tok := clientToken(r)
 		if tok == "" {
 			s.writeJSONError(w, http.StatusUnauthorized,
@@ -266,24 +309,24 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 		up, lease, err = s.chatAttempt(ctx, model, normalized,
 			func(ctx context.Context, model string) (*pool.Lease, error) {
-				return s.pool.AcquireBridge(ctx, tok, model)
+				return p.AcquireBridge(ctx, tok, model)
 			},
-			s.pool.Chat,
-			s.pool.InvalidateBridgeSession,
-			s.pool.InvalidateBridgeRun,
-			func(l *pool.Lease) { s.pool.CooldownBridge(l, runs.DefaultCooldown) },
-			s.pool.CooldownBridgeBan,
-			s.pool.CooldownBridgeRateLimit,
+			p.Chat,
+			func(l *pool.Lease) { p.InvalidateBridgeSession(ctx, l) },
+			p.InvalidateBridgeRun,
+			func(l *pool.Lease) { p.CooldownBridge(l, runs.DefaultCooldown) },
+			p.CooldownBridgeBan,
+			p.CooldownBridgeRateLimit,
 		)
 	} else {
 		up, lease, err = s.chatAttempt(ctx, model, normalized,
-			func(ctx context.Context, model string) (*pool.Lease, error) { return s.pool.Acquire(ctx, model) },
-			s.pool.Chat,
-			func(l *pool.Lease) { s.pool.InvalidateSession(l.Token) },
-			func(l *pool.Lease, agentID string) { s.pool.InvalidateRun(l.Token, agentID) },
-			func(l *pool.Lease) { s.pool.CooldownToken(l.Token, runs.DefaultCooldown) },
-			func(l *pool.Lease, be *upstream.BanError) { s.pool.CooldownTokenBan(l.Token, be) },
-			func(l *pool.Lease, rle *upstream.RateLimitError) { s.pool.CooldownTokenRateLimit(l.Token, rle) },
+			func(ctx context.Context, model string) (*pool.Lease, error) { return p.Acquire(ctx, model) },
+			p.Chat,
+			func(l *pool.Lease) { p.InvalidateSession(ctx, l.Token) },
+			func(l *pool.Lease, agentID string) { p.InvalidateRun(l.Token, agentID) },
+			func(l *pool.Lease) { p.CooldownToken(l.Token, runs.DefaultCooldown) },
+			func(l *pool.Lease, be *upstream.BanError) { p.CooldownTokenBan(l.Token, be) },
+			func(l *pool.Lease, rle *upstream.RateLimitError) { p.CooldownTokenRateLimit(l.Token, l.AgentID, rle) },
 		)
 	}
 	if err != nil {
@@ -291,7 +334,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = up.Close() }()
-	defer s.pool.LeaseRelease(lease)
+	defer p.LeaseRelease(lease)
 
 	routingAttrs := []any{
 		"token", tokenLabel(lease),
@@ -372,7 +415,7 @@ func (s *Server) chatAttempt(
 	release := func() {
 		if !released {
 			released = true
-			s.pool.LeaseRelease(lease)
+			s.pool.Load().LeaseRelease(lease)
 		}
 	}
 	defer release()
@@ -547,7 +590,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 // handleHealthz reports uptime, model count, the per-token snapshot, and
 // the cached bridge entries (bridge mode).
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	snaps := s.pool.Snapshot()
+	snaps := s.pool.Load().Snapshot()
 	w.Header().Set("Content-Type", "application/json")
 	tokens := make([]map[string]any, 0, len(snaps))
 	for _, snap := range snaps {
@@ -593,7 +636,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"uptime_seconds": time.Since(s.started).Seconds(),
 		"models":         s.reg.ModelCount(),
 		"tokens":         tokens,
-		"bridge_tokens":  s.pool.BridgeCount(),
+		"bridge_tokens":  s.pool.Load().BridgeCount(),
 	})
 }
 
@@ -602,7 +645,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	var sb strings.Builder
 	uptime := time.Since(s.started).Seconds()
-	ps := s.pool.PoolSnapshot()
+	ps := s.pool.Load().PoolSnapshot()
 	snaps := ps.Tokens
 
 	sb.WriteString("# HELP freebuff_proxy_uptime_seconds Process uptime in seconds\n")
@@ -692,22 +735,100 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleReload handles POST /admin/reload for hot configuration reloads (#26).
+// Config is re-read from the same sources as boot (the -config file, ./.env,
+// environment) and applied atomically. When pool-affecting keys changed the
+// pool is rebuilt and swapped; the old pool stops its background jobs
+// immediately and is drained after a short grace so in-flight requests finish.
 func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 	s.logger.Info("admin reload requested")
-	newCfg, err := config.Load("")
+	newCfg, err := config.Load(s.configPath)
 	if err != nil {
 		s.writeJSONError(w, http.StatusInternalServerError, "failed to reload config: "+err.Error(), "internal_error", "reload_failed", 0)
 		return
 	}
-	s.cfg = &newCfg
-	s.logger.Info("config reloaded successfully", "auth_tokens", len(newCfg.AuthTokens), "safe_mode", newCfg.SafeMode)
+	if err := s.reload(&newCfg); err != nil {
+		s.writeJSONError(w, http.StatusInternalServerError, "failed to apply reload: "+err.Error(), "internal_error", "reload_failed", 0)
+		return
+	}
+	cur := s.cfg.Load()
+	s.logger.Info("config reloaded successfully", "auth_tokens", len(cur.AuthTokens), "safe_mode", cur.SafeMode)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":      "ok",
 		"message":     "configuration reloaded",
-		"auth_tokens": len(newCfg.AuthTokens),
-		"safe_mode":   newCfg.SafeMode,
+		"auth_tokens": len(cur.AuthTokens),
+		"safe_mode":   cur.SafeMode,
+		"bridge_mode": cur.BridgeMode(),
 	})
+}
+
+// reload applies newCfg atomically: the config pointer is always swapped; the
+// pool is rebuilt and swapped when pool-affecting keys changed, so the new
+// requests see the new tokens/routing while the old pool is drained in the
+// background. Tests call it directly with a fabricated config.
+func (s *Server) reload(newCfg *config.Config) error {
+	if newCfg == nil {
+		return errors.New("reload: nil config")
+	}
+	s.poolMu.Lock()
+	defer s.poolMu.Unlock()
+
+	oldCfg := s.cfg.Load()
+	oldPool := s.pool.Load()
+
+	if poolAffectingChanged(oldCfg, newCfg) {
+		newPool, err := pool.Build(newCfg, s.reg, s.logger)
+		if err != nil {
+			return fmt.Errorf("reload: rebuild pool: %w", err)
+		}
+		if s.shutdownCtx != nil {
+			newPool.Start(s.shutdownCtx)
+		}
+		s.pool.Store(newPool)
+		s.cfg.Store(newCfg)
+		// Stop the old pool's background jobs now (they would contend with
+		// the new pool on the same tokens), then drain its runs/sessions
+		// after a grace so in-flight requests are not cut off mid-stream.
+		oldPool.StopBackground()
+		go func(p *pool.Pool) {
+			time.Sleep(poolReloadDrainGrace)
+			ctx, cancel := context.WithTimeout(context.Background(), poolReloadDrainGrace)
+			defer cancel()
+			p.Shutdown(ctx)
+		}(oldPool)
+		s.logger.Info("pool rebuilt on reload", "tokens", len(newCfg.AuthTokens), "bridge_mode", newCfg.BridgeMode())
+	} else {
+		s.cfg.Store(newCfg)
+	}
+	return nil
+}
+
+// poolReloadDrainGrace is how long a swapped-out pool keeps running after a
+// reload so in-flight requests (typically seconds) can finish before its
+// runs/sessions are drained.
+const poolReloadDrainGrace = 30 * time.Second
+
+// poolAffectingChanged reports whether any config key that changes the pool,
+// its upstream clients, sessions, or run managers differs between old and
+// new. Server-only keys (API_KEYS, LISTEN_ADDR, LOG_*, DEBUG_DUMP,
+// REGISTRY_REFRESH) are excluded: they take effect without a pool rebuild.
+func poolAffectingChanged(oldCfg, newCfg *config.Config) bool {
+	return !reflect.DeepEqual(oldCfg.AuthTokens, newCfg.AuthTokens) ||
+		oldCfg.UpstreamBaseURL != newCfg.UpstreamBaseURL ||
+		oldCfg.HTTPProxy != newCfg.HTTPProxy ||
+		oldCfg.SOCKS5Proxy != newCfg.SOCKS5Proxy ||
+		!reflect.DeepEqual(oldCfg.SOCKS5Proxies, newCfg.SOCKS5Proxies) ||
+		oldCfg.ProxyRotation != newCfg.ProxyRotation ||
+		oldCfg.TLSFingerprint != newCfg.TLSFingerprint ||
+		oldCfg.RotationInterval != newCfg.RotationInterval ||
+		oldCfg.RequestTimeout != newCfg.RequestTimeout ||
+		oldCfg.SessionCallTimeout != newCfg.SessionCallTimeout ||
+		oldCfg.TransientRetries != newCfg.TransientRetries ||
+		oldCfg.CostMode != newCfg.CostMode ||
+		oldCfg.RequestJitter != newCfg.RequestJitter ||
+		oldCfg.CLIVersion != newCfg.CLIVersion ||
+		oldCfg.MaxMessagesPerDay != newCfg.MaxMessagesPerDay ||
+		oldCfg.IdleRotationTimeout != newCfg.IdleRotationTimeout
 }
 
 // --- error mapping ---

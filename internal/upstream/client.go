@@ -57,13 +57,6 @@ var (
 	ErrBanned = errors.New("upstream account banned")
 )
 
-// WaitRoom carries queue details for ErrWaitingRoom.
-type WaitRoom struct {
-	Position   int
-	QueueDepth int
-	RetryAfter time.Duration
-}
-
 // WaitingRoomError is the concrete value behind ErrWaitingRoom; callers
 // unwrap it (errors.As) to surface 503 + Retry-After to the client.
 type WaitingRoomError struct {
@@ -1047,11 +1040,11 @@ func classifyError(status int, body string, hdr http.Header) error {
 	retryAfter := parseRetryAfter(hdr)
 
 	switch {
-	case status == http.StatusForbidden && (strings.Contains(lower, `"status":"banned"`) || strings.Contains(lower, "banned")):
+	case status == http.StatusForbidden && isBanBody(body):
 		return parseBan(body)
 	case status == http.StatusUnauthorized:
 		return fmt.Errorf("%w: %d %s", ErrAuthRejected, status, truncate(body, 200))
-	case status == http.StatusServiceUnavailable:
+	case status == http.StatusServiceUnavailable && containsAny(lower, "waiting", "queue", "queued", "retry after", "retry_after", "retryafter"):
 		return &WaitingRoomError{RetryAfter: retryAfter, Detail: truncate(body, 200)}
 	case containsAny(lower, "freebuff_update_required", "waiting_room_required", "waiting_room_queued",
 		"session_superseded", "session_expired", "session_model_mismatch", "model_locked"):
@@ -1063,6 +1056,14 @@ func classifyError(status int, body string, hdr http.Header) error {
 	default:
 		return &UpstreamError{Status: status, Body: truncate(body, 500), RetryAfter: retryAfter}
 	}
+}
+
+// isBanBody reports whether the body is a structured account ban
+// ({"status":"banned", ...}). A bare mention of "banned" in an unrelated
+// error body is NOT enough — it would misclassify transient failures.
+func isBanBody(body string) bool {
+	lower := strings.ToLower(body)
+	return strings.Contains(lower, `"status":"banned"`) || strings.Contains(lower, `"status": "banned"`)
 }
 
 // NextPacificMidnight returns the upcoming 00:00 Pacific Time in UTC

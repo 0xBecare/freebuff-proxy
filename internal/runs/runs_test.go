@@ -453,6 +453,54 @@ func TestRateLimitAndBanCooldowns(t *testing.T) {
 		t.Errorf("Snapshot.BanError = nil, want non-nil")
 	}
 }
+func TestRateLimitAgentIsolation(t *testing.T) {
+	mock := testutil.NewMock()
+	defer mock.Close()
+	mgr, _ := newTestManager(t, mock, time.Hour)
+
+	ctx := context.Background()
+	if _, err := mgr.Acquire(ctx, "base2-free-glm"); err != nil {
+		t.Fatal(err)
+	}
+	mgr.Release(mgr.runs["base2-free-glm"])
+
+	rle := &upstream.RateLimitError{Body: "glm rate limit", RetryAfter: 5 * time.Minute}
+	mgr.CooldownRateLimitAgent(rle, "base2-free-glm")
+
+	// The affected agent must surface the remembered 429.
+	if _, err := mgr.Acquire(ctx, "base2-free-glm"); !errors.Is(err, upstream.ErrRateLimited) {
+		t.Errorf("Acquire(glm) = %v, want rate limited", err)
+	}
+
+	// Other agents must keep working.
+	runB, err := mgr.Acquire(ctx, "base2-free-laguna-s-2-1")
+	if err != nil {
+		t.Errorf("Acquire(other agent) = %v, want success", err)
+	}
+	mgr.Release(runB)
+
+	// The token-wide cooldown stays empty (no global lock).
+	if until := mgr.CooldownUntil(); !until.IsZero() {
+		t.Errorf("CooldownUntil = %v, want zero (per-agent lock only)", until)
+	}
+	if rleGot := mgr.RateLimitErrorAgent("base2-free-glm"); rleGot == nil {
+		t.Errorf("RateLimitErrorAgent(glm) = nil, want remembered error")
+	}
+	if rleGot := mgr.RateLimitErrorAgent("base2-free-laguna-s-2-1"); rleGot != nil {
+		t.Errorf("RateLimitErrorAgent(other) != nil, want nil")
+	}
+
+	// Expired per-agent cooldown unlocks that agent.
+	mgr.mu.Lock()
+	mgr.agentCooldowns["base2-free-glm"] = time.Now().Add(-1 * time.Second)
+	mgr.mu.Unlock()
+	runG, err := mgr.Acquire(ctx, "base2-free-glm")
+	if err != nil {
+		t.Errorf("Acquire(glm) after expiry = %v, want success", err)
+	}
+	mgr.Release(runG)
+}
+
 func TestInvalidateRun(t *testing.T) {
 	mock := testutil.NewMock()
 	defer mock.Close()

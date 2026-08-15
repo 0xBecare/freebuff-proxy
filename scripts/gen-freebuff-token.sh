@@ -154,6 +154,7 @@ if [ "$MODE" = "save" ]; then
   }
 }
 CRED
+  chmod 600 "$CRED_PATH"
   gray "  Saved to: $CRED_PATH"
 fi
 

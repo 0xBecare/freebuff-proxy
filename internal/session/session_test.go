@@ -239,7 +239,7 @@ func TestInvalidateRefreshes(t *testing.T) {
 	if _, err := mgr.EnsureSession(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	mgr.Invalidate()
+	mgr.Invalidate(context.Background())
 	if _, err := mgr.EnsureSession(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -373,6 +373,58 @@ func TestRateLimitedError(t *testing.T) {
 	}
 	if rle.RetryAfter != 45*time.Second {
 		t.Errorf("RetryAfter = %v, want 45s", rle.RetryAfter)
+	}
+}
+
+func TestModelSwitchReleasesOldSession(t *testing.T) {
+	mock := testutil.NewMock()
+	defer mock.Close()
+	var createdModels []string
+	sessionEnds := 0
+	mock.SessionHandler = func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			model := r.Header.Get("x-freebuff-model")
+			createdModels = append(createdModels, model)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"status":"active","instanceId":"inst-`+model+`","model":"`+model+`","expiresAt":"2030-01-01T00:00:00Z"}`)
+		case http.MethodDelete:
+			sessionEnds++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"status":"ended"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}
+
+	mgr := newTestManager(t, mock)
+	ctx := context.Background()
+
+	first, err := mgr.EnsureSessionForModel(ctx, "openai/gpt-5.6-luna")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != "inst-openai/gpt-5.6-luna" {
+		t.Errorf("first instance = %q", first)
+	}
+
+	second, err := mgr.EnsureSessionForModel(ctx, "deepseek/deepseek-v4-flash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second != "inst-deepseek/deepseek-v4-flash" {
+		t.Errorf("second instance = %q, want the new model's instance", second)
+	}
+	if len(createdModels) != 2 {
+		t.Fatalf("createdModels = %v, want 2 creates", createdModels)
+	}
+	if createdModels[0] != "openai/gpt-5.6-luna" || createdModels[1] != "deepseek/deepseek-v4-flash" {
+		t.Errorf("createdModels = %v, want gpt-5.6-luna then deepseek-v4-flash", createdModels)
+	}
+	if sessionEnds != 1 {
+		t.Errorf("session ends = %d, want 1 (old session released before switch)", sessionEnds)
 	}
 }
 

@@ -69,7 +69,7 @@ func newTestServerCfg(t *testing.T, apiKeys []string, mut func(*config.Config), 
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := server.New(cfg, p, reg, nil)
+	srv := server.New(cfg, p, reg, nil, "")
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	return ts, p
@@ -710,6 +710,77 @@ func TestAdminReload(t *testing.T) {
 	}
 }
 
+// TestReloadRebuildsPoolOnTokenChange verifies a reload that changes
+// AUTH_TOKENS rebuilds and swaps the pool (healthz reflects the new token
+// count) instead of only mutating the config pointer.
+func TestReloadRebuildsPoolOnTokenChange(t *testing.T) {
+	mock0 := testutil.NewMock()
+	defer mock0.Close()
+	mock1 := testutil.NewMock()
+	defer mock1.Close()
+	ts, _ := newTestServer(t, nil, mock0, mock1)
+
+	countTokens := func() int {
+		resp, data := doJSON(t, http.MethodGet, ts.URL+"/healthz", nil, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("healthz = %d: %s", resp.StatusCode, data)
+		}
+		var out struct {
+			Tokens []any `json:"tokens"`
+		}
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatalf("healthz JSON: %v", err)
+		}
+		return len(out.Tokens)
+	}
+
+	if got := countTokens(); got != 2 {
+		t.Fatalf("tokens before reload = %d, want 2", got)
+	}
+
+	// Reload with a different token count: the pool must be rebuilt.
+	t.Setenv("UPSTREAM_BASE_URL", mock0.URL())
+	t.Setenv("AUTH_TOKENS", "tok-env")
+	t.Setenv("API_KEYS", "")
+	t.Setenv("LISTEN_ADDR", "127.0.0.1:3457")
+	resp, data := doJSON(t, http.MethodPost, ts.URL+"/admin/reload", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("reload = %d: %s", resp.StatusCode, data)
+	}
+	if got := countTokens(); got != 1 {
+		t.Errorf("tokens after reload = %d, want 1 (pool rebuilt)", got)
+	}
+}
+
+// TestReloadAppliesApiKeysPerRequest verifies that reloading API_KEYS takes
+// effect per request (requireAuth reads the current config, not the value
+// frozen when the handler was built).
+func TestReloadAppliesApiKeysPerRequest(t *testing.T) {
+	mock := testutil.NewMock()
+	defer mock.Close()
+	ts, _ := newTestServer(t, []string{"sk-test"}, mock)
+
+	// With API_KEYS set, chat without a key is 401.
+	resp, data := doJSON(t, http.MethodPost, ts.URL+"/v1/chat/completions", chatBody(modelA), nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("chat without key = %d, want 401: %s", resp.StatusCode, data)
+	}
+
+	// Reload with API_KEYS empty → the next chat without a key must reach
+	// the pool (200) because auth is enforced against the current config.
+	t.Setenv("UPSTREAM_BASE_URL", mock.URL())
+	t.Setenv("AUTH_TOKENS", "tok-0")
+	t.Setenv("API_KEYS", "")
+	resp, data = doJSON(t, http.MethodPost, ts.URL+"/admin/reload", nil, map[string]string{"Authorization": "Bearer sk-test"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("reload = %d: %s", resp.StatusCode, data)
+	}
+	resp, data = doJSON(t, http.MethodPost, ts.URL+"/v1/chat/completions", chatBody(modelA), nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("chat after reload without key = %d, want 200: %s", resp.StatusCode, data)
+	}
+}
+
 func TestAllTokensDead502(t *testing.T) {
 	bad0 := testutil.NewMock()
 	defer bad0.Close()
@@ -788,7 +859,7 @@ func newBridgeTestServer(t *testing.T, mock *testutil.MockUpstream) (*httptest.S
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := server.New(cfg, p, reg, nil)
+	srv := server.New(cfg, p, reg, nil, "")
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	return ts, p
@@ -963,7 +1034,7 @@ func TestChatModelAliasesAndReasoningEffort(t *testing.T) {
 		ModelAliases: map[string]string{
 			"gpt-4o": modelA,
 		},
-	}, p, reg, nil)
+	}, p, reg, nil, "")
 	tsAlias := httptest.NewServer(srv.Handler())
 	t.Cleanup(tsAlias.Close)
 
@@ -1045,7 +1116,7 @@ func TestMetricsTransientRetryCounters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := server.New(cfg, p, reg, nil)
+	srv := server.New(cfg, p, reg, nil, "")
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 

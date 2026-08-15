@@ -95,8 +95,8 @@ func TestRoundRobinDistribution(t *testing.T) {
 	const n = 6
 	got := make([]int, n)
 	for i := 0; i < n; i++ {
-		p.InvalidateSession(0)
-		p.InvalidateSession(1)
+		p.InvalidateSession(context.Background(), 0)
+		p.InvalidateSession(context.Background(), 1)
 		lease, err := p.Acquire(context.Background(), modelA)
 		if err != nil {
 			t.Fatal(err)
@@ -452,7 +452,7 @@ func TestInvalidateSessionRecreates(t *testing.T) {
 		t.Fatalf("session creates = %d, want 1", mock.SessionCreates)
 	}
 
-	p.InvalidateSession(lease.Token)
+	p.InvalidateSession(context.Background(), lease.Token)
 	lease2, err := p.Acquire(context.Background(), modelA)
 	if err != nil {
 		t.Fatal(err)
@@ -466,8 +466,8 @@ func TestInvalidateSessionRecreates(t *testing.T) {
 	}
 
 	// Out-of-range tokens are ignored without panicking.
-	p.InvalidateSession(-1)
-	p.InvalidateSession(99)
+	p.InvalidateSession(context.Background(), -1)
+	p.InvalidateSession(context.Background(), 99)
 }
 
 func TestInvalidateRunRestarts(t *testing.T) {
@@ -1041,7 +1041,7 @@ func TestPoolCooldownRateLimitAndBan(t *testing.T) {
 	p := newTestPool(t, mock)
 
 	rle := &upstream.RateLimitError{Body: "rate limit", RetryAfter: 10 * time.Minute}
-	p.CooldownTokenRateLimit(0, rle)
+	p.CooldownTokenRateLimit(0, agentA, rle)
 
 	be := &upstream.BanError{Body: "account banned", ResumesAt: time.Now().Add(1 * time.Hour)}
 	p.CooldownTokenBan(0, be)
@@ -1062,7 +1062,7 @@ func TestBridgeInvalidationAndCooldowns(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	p.InvalidateBridgeSession(lease)
+	p.InvalidateBridgeSession(context.Background(), lease)
 	p.InvalidateBridgeRun(lease, lease.AgentID)
 	p.CooldownBridge(lease, 5*time.Minute)
 	p.CooldownBridgeRateLimit(lease, &upstream.RateLimitError{Body: "rate limit", RetryAfter: 5 * time.Minute})
@@ -1076,13 +1076,13 @@ func TestPoolInvalidateToken(t *testing.T) {
 	defer mock.Close()
 	p := newTestPool(t, mock)
 
-	p.InvalidateSession(0)
-	p.InvalidateSession(999) // out of range safe
+	p.InvalidateSession(context.Background(), 0)
+	p.InvalidateSession(context.Background(), 999) // out of range safe
 	p.InvalidateRun(0, "base2-free")
 	p.InvalidateRun(999, "base2-free") // out of range safe
 	p.CooldownToken(0, 5*time.Minute)
 	p.CooldownToken(999, 5*time.Minute)
-	p.CooldownTokenRateLimit(999, nil)
+	p.CooldownTokenRateLimit(999, agentA, nil)
 	p.CooldownTokenBan(999, nil)
 }
 
@@ -1097,8 +1097,8 @@ func TestMultiTokenRateLimitAndBanFailover(t *testing.T) {
 	rle := &upstream.RateLimitError{Body: "rate limit", RetryAfter: 10 * time.Minute}
 	be := &upstream.BanError{Body: "banned", ResumesAt: time.Now().Add(1 * time.Hour)}
 
-	p.CooldownTokenRateLimit(0, rle)
-	p.CooldownTokenRateLimit(1, rle)
+	p.CooldownTokenRateLimit(0, agentA, rle)
+	p.CooldownTokenRateLimit(1, agentA, rle)
 
 	_, err := p.Acquire(context.Background(), modelA)
 	if err == nil || !errors.Is(err, upstream.ErrRateLimited) {

@@ -203,6 +203,26 @@ func (m *Manager) refresh(ctx context.Context, requestedModel string) error {
 		if cached != nil && cached.status == "queued" && cached.instanceID != "" {
 			st, err = m.client.GetSession(ctx, cached.instanceID)
 		} else {
+			// Switching models: the upstream binds ONE session per account to
+			// a single model. Creating a session for a different model while
+			// the old one is still active returns the OLD session (or
+			// model_locked), which fails chats with session_model_mismatch.
+			// Release the old slot first, mirroring the CLI behavior
+			// ("restart freebuff to switch models").
+			if cached != nil && cached.status == "active" && cached.instanceID != "" &&
+				cached.model != "" && cached.model != targetModel {
+				m.mu.Lock()
+				oldInstance := cached.instanceID
+				m.mu.Unlock()
+				slog.Debug("session released before model switch",
+					"instance_id", oldInstance, "old_model", cached.model, "new_model", targetModel)
+				_ = m.client.EndSession(ctx, oldInstance)
+				m.mu.Lock()
+				if m.state != nil && m.state.instanceID == oldInstance {
+					m.state = nil
+				}
+				m.mu.Unlock()
+			}
 			st, err = m.client.CreateSessionForModel(ctx, targetModel)
 		}
 		if err != nil {
@@ -380,8 +400,13 @@ func (m *Manager) Snapshot() SessionSnapshot {
 }
 
 // Invalidate drops the cached session so the next EnsureSession re-creates
-// it. Used when a chat request reports a session-level error.
-func (m *Manager) Invalidate() {
+// it, first releasing the upstream slot so the re-created session is not
+// bound to the old model. The upstream binds one session per account to a
+// single model; without the DELETE a stale slot makes CreateSessionForModel
+// return the old session and chats fail with session_model_mismatch (the
+// recovery path hits this after a chat reports a session-level error). The
+// upstream DELETE is best-effort: a dead session 404s, which is fine.
+func (m *Manager) Invalidate(ctx context.Context) {
 	m.mu.Lock()
 	instanceID := ""
 	if m.state != nil {
@@ -389,6 +414,9 @@ func (m *Manager) Invalidate() {
 	}
 	m.state = nil
 	m.mu.Unlock()
+	if instanceID != "" {
+		_ = m.client.EndSession(ctx, instanceID)
+	}
 	slog.Debug("session invalidated", "instance_id", instanceID)
 }
 

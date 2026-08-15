@@ -65,11 +65,17 @@ type RunManager struct {
 	runs          map[string]*Run // agentID → current run
 	draining      []*Run          // rotated runs awaiting FINISH
 	cooldownUntil time.Time
-	// rateLimit is the last 429 rate-limit error applied to this token's
-	// cooldown. It is surfaced by RateLimitError() so exhausted tokens
-	// keep returning 429 + Retry-After instead of a generic 502 while the
-	// cooldown window is active.
+	// rateLimit is the last account-wide 429 rate-limit error applied to
+	// this token's cooldown (session-level quota). It is surfaced by
+	// RateLimitError() so exhausted tokens keep returning 429 + Retry-After
+	// instead of a generic 502 while the cooldown window is active.
 	rateLimit *upstream.RateLimitError
+	// agentCooldowns / agentRateLimits track per-agent rate-limit cooldowns
+	// (model-level quota, e.g. a model that hit its own 429). Locking only
+	// the affected agent keeps the rest of the token's models working
+	// instead of freezing the whole token until the window ends.
+	agentCooldowns  map[string]time.Time
+	agentRateLimits map[string]*upstream.RateLimitError
 	// banUntil is set when the account is banned; Acquire rejects with the
 	// remembered ban error until the unban time.
 	banUntil time.Time
@@ -104,6 +110,17 @@ func (m *RunManager) Acquire(ctx context.Context, agentID string) (*Run, error) 
 	}
 
 	m.mu.Lock()
+	// Per-agent rate-limit cooldown: only the affected agent is locked; the
+	// remembered error is surfaced so the client keeps getting 429 instead
+	// of a generic 502.
+	if until, ok := m.agentCooldowns[agentID]; ok && time.Now().Before(until) {
+		rle := m.agentRateLimits[agentID]
+		m.mu.Unlock()
+		if rle != nil {
+			return nil, rle
+		}
+		return nil, fmt.Errorf("agent %s cooling down until %s", agentID, until.Format(time.RFC3339))
+	}
 	if now := time.Now(); now.Before(m.cooldownUntil) {
 		until := m.cooldownUntil
 		m.mu.Unlock()
@@ -181,6 +198,11 @@ func (m *RunManager) Maintain(ctx context.Context) {
 	var toRotate []string
 	for agentID, run := range m.runs {
 		if time.Since(run.StartedAt) >= m.rotationInterval {
+			// Skip agents in a per-agent rate-limit cooldown: rotating would
+			// START a fresh run upstream for a model that is quota-locked.
+			if until, ok := m.agentCooldowns[agentID]; ok && time.Now().Before(until) {
+				continue
+			}
 			toRotate = append(toRotate, agentID)
 		}
 	}
@@ -276,6 +298,8 @@ func (m *RunManager) Cooldown(d time.Duration) {
 	m.cooldownUntil = time.Now().Add(d)
 	m.rateLimit = nil
 	m.ban = nil
+	m.agentCooldowns = nil
+	m.agentRateLimits = nil
 	m.mu.Unlock()
 }
 
@@ -306,13 +330,51 @@ func (m *RunManager) CooldownRateLimit(rle *upstream.RateLimitError) {
 	m.ban = nil
 }
 
-// RateLimitError returns the remembered rate-limit error while its
-// cooldown is still active, nil otherwise.
+// RateLimitError returns the remembered account-wide rate-limit error while
+// its cooldown is still active, nil otherwise.
 func (m *RunManager) RateLimitError() *upstream.RateLimitError {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if time.Now().Before(m.cooldownUntil) && m.rateLimit != nil {
 		return m.rateLimit
+	}
+	return nil
+}
+
+// CooldownRateLimitAgent applies a per-agent rate-limit cooldown (a model
+// hit its own quota, e.g. a model-specific 429). Only the affected agent is
+// locked; the remembered error is surfaced by RateLimitErrorAgent while the
+// window is active. Errors with RetryAfter <= 0 fall back to the reset
+// timestamp or the next Pacific midnight, mirroring CooldownRateLimit.
+func (m *RunManager) CooldownRateLimitAgent(rle *upstream.RateLimitError, agentID string) {
+	if rle == nil || agentID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	until := time.Now().Add(rle.RetryAfter)
+	if rle.RetryAfter <= 0 {
+		if !rle.ResetAt.IsZero() && rle.ResetAt.After(time.Now()) {
+			until = rle.ResetAt
+		} else {
+			until = upstream.NextPacificMidnight()
+		}
+	}
+	if m.agentCooldowns == nil {
+		m.agentCooldowns = make(map[string]time.Time)
+		m.agentRateLimits = make(map[string]*upstream.RateLimitError)
+	}
+	m.agentCooldowns[agentID] = until
+	m.agentRateLimits[agentID] = rle
+}
+
+// RateLimitErrorAgent returns the remembered per-agent rate-limit error
+// while its cooldown is still active, nil otherwise.
+func (m *RunManager) RateLimitErrorAgent(agentID string) *upstream.RateLimitError {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if until, ok := m.agentCooldowns[agentID]; ok && time.Now().Before(until) {
+		return m.agentRateLimits[agentID]
 	}
 	return nil
 }
@@ -335,6 +397,8 @@ func (m *RunManager) CooldownBan(be *upstream.BanError) {
 	// the cooldown-skip branch instead of re-hitting upstream).
 	m.cooldownUntil = m.banUntil
 	m.rateLimit = nil // a ban supersedes any rate-limit cooldown
+	m.agentCooldowns = nil
+	m.agentRateLimits = nil
 	m.mu.Unlock()
 }
 
