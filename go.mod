@@ -3,9 +3,9 @@ module freebuff-proxy
 go 1.26
 
 require (
-	github.com/andybalholm/brotli v1.2.2
+	github.com/andybalholm/brotli v1.2.3
 	github.com/refraction-networking/utls v1.8.2
-	golang.org/x/net v0.57.0
+	golang.org/x/net v0.58.0
 )
 
 require (
